@@ -2,6 +2,11 @@ export interface Fixture {
   name: string;
   description: string;
   xml: string;
+  /**
+   * Selector for the elements that are interactive in viewer mode, on top of the defaults
+   * (`.room` and ids starting with `room-` or `booth-`).
+   */
+  regions?: string;
 }
 
 const floorPlan = `<!-- Generated from Katopsi-1.5-2.pdf -->
@@ -945,3 +950,17 @@ export const FIXTURES: Fixture[] = [
     xml: generateGrid(25, 40),
   },
 ];
+
+// Your own drawings, kept out of the repository: put SVGs in fixtures-private/ and run
+// `npm run fixtures:local`. The module it writes is ignored by git, so it may not exist; a
+// require inside try is how Metro is told that.
+function loadLocalFixtures(): Fixture[] {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return (require('./fixtures.local') as { LOCAL_FIXTURES: Fixture[] }).LOCAL_FIXTURES;
+  } catch {
+    return [];
+  }
+}
+
+FIXTURES.push(...loadLocalFixtures());

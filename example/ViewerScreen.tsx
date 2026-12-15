@@ -14,6 +14,9 @@ interface RegionData {
 type BadgeMode = 'always' | 'when large' | 'no overlap';
 const BADGE_MODES: BadgeMode[] = ['always', 'when large', 'no overlap'];
 
+/** One object for every render: the viewer restyles an element only when its style object changes. */
+const SELECTED_STYLE = { stroke: { type: 'color', value: '#16a34a' }, strokeWidth: 3, fillOpacity: 0.55 } as const;
+
 function Badge({ label, selected }: { label: string; selected: boolean }): React.ReactElement {
   return (
     <View style={[styles.badge, selected && styles.badgeSelected]}>
@@ -44,6 +47,7 @@ export function ViewerScreen({ fixture }: { fixture: Fixture }): React.ReactElem
       if (node.kind === 'group') node.children.forEach(visit);
     };
     visit(document.root);
+    if (fixture.regions) for (const node of document.querySelectorAll(fixture.regions)) candidates.add(node);
     let index = 1;
     for (const node of candidates) {
       if (!node.id) continue;
@@ -51,7 +55,7 @@ export function ViewerScreen({ fixture }: { fixture: Fixture }): React.ReactElem
       index++;
     }
     return record;
-  }, [document]);
+  }, [document, fixture.regions]);
 
   const describeCamera = useCallback((): string => {
     const current = viewer.current?.getCamera();
@@ -97,7 +101,7 @@ export function ViewerScreen({ fixture }: { fixture: Fixture }): React.ReactElem
         selectionMode={mode}
         selection={selection}
         onSelectionChange={setSelection}
-        selectedStyle={{ stroke: { type: 'color', value: '#16a34a' }, strokeWidth: 3, fillOpacity: 0.55 }}
+        selectedStyle={SELECTED_STYLE}
         decorators={regionCount > 0 && regionCount <= 200 ? decorators : undefined}
         onElementPress={onElementPress}
         onElementLongPress={(hit) => {

@@ -12,6 +12,8 @@ fixtures/generated/
 
 # Private fixtures (client-owned drawings must never be committed)
 fixtures-private/
+# ...and the module `npm run fixtures:local` generates from them for the example app
+example/fixtures.local.ts
 
 # Editor / tool local config
 .claude/
