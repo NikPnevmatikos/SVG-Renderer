@@ -8,6 +8,62 @@ All notable changes to this project are documented here. The format follows
 
 Nothing yet.
 
+## 0.4.0 - 2026-12-15
+
+svg-core 0.2.0 and svg-renderer 0.4.0. A performance release for the React Native viewer: after
+a gesture and on a tap it now redoes only what changed, and it no longer shows blank space while
+panning or zooming out.
+
+### Changed
+
+- `svg-core`: `document.plan(options)` caches its result per options object, as the default
+  plan already was. A viewer that lays the drawing out again after every gesture with the same
+  options now plans it once. Options are read once: pass a new object to plan differently. This
+  is why the core moves to 0.2.0: code that changed what an options object's `interactive`
+  function answers and planned again with the same object now gets the earlier plan.
+- `svg-renderer`: requires `svg-core` ^0.2.0.
+- `svg-renderer`: `SvgRenderer` keeps the plan, the drawing's elements and the root props in
+  separate steps. A render that changes neither the plan nor the overrides (another `viewBox`,
+  size, `style` or `children`, or a parent that simply rendered again) no longer renders every
+  shape again.
+- `svg-renderer/viewer`: a layer renders again only when something it draws has changed. After
+  each gesture the outgoing layer used to render in full twice before it was dropped, and the new
+  layer once more after it was ready: with a drawing of 550 units, about 2,200 component renders
+  per gesture where 550 (mounting the new layer) are needed. In-SVG decorators are evaluated per
+  layer, for the camera that layer was laid out for.
+- `svg-renderer`: when `overrides` change, `SvgRenderer` renders again only the elements whose
+  override is a different object than before, and the groups around them. Everything else keeps
+  its element and is skipped.
+- `svg-renderer/viewer`: a tap no longer plans and draws the whole drawing again. Selecting or
+  pressing an interactive element keeps the plan (it changes only when an override lands on a
+  node that is not interactive), and only the restyled elements render. With a drawing of 550
+  units a tap was one planning pass and 552 component renders, and the same again when
+  `pressedStyle` wore off; it is now no planning and one or two renders per layer.
+- Example app and development dependencies upgraded to Expo SDK 58 (React Native 0.88, React
+  19.3, react-native-svg 15.16, reanimated 4.7, gesture-handler 3.3). The published peer ranges
+  are unchanged. The viewer still uses gesture-handler's `Gesture` builder API, which 3.x keeps
+  but marks as deprecated.
+- Example app: the "Floor plan" fixture is the hand-written synthetic drawing again, as its
+  description says.
+
+### Fixed
+
+- `svg-renderer/viewer`: no more blank space during gestures. Zoomed in past the pixel budget,
+  a layer covers the viewport plus some overscan, so a long pan or a zoom out showed empty space
+  until the next layer was ready. The viewer now keeps a backdrop under the detail layers: the
+  whole drawing at the scale that fits the viewport, shown only where the detail layer does not
+  reach. It is the layer the viewer starts with, so mounting costs the same; a gesture still
+  mounts one layer, and returning to the fitted view mounts none.
+
+### Added
+
+- `svg-renderer`: `planToChildren(plan, document, overrides?)`, the element descriptions that go
+  inside the root `<Svg>`, without the root, and `createChildrenBuilder(plan, document)`, which
+  describes the same plan again as overrides change and hands back the same description objects
+  for everything a change did not touch.
+- Example app: `npm run fixtures:local` lists your own SVGs from the git-ignored
+  `fixtures-private/` folder among the example's fixtures, without committing them.
+
 ## 0.3.1 - 2026-09-10
 
 svg-core 0.1.1 and svg-renderer 0.3.1.
