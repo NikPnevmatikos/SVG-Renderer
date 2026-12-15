@@ -4,7 +4,12 @@
     "outDir": "./dist",
     "rootDir": "./src",
     "module": "CommonJS",
-    "moduleResolution": "Node10"
+    "moduleResolution": "Node10",
+    // React Native 0.87+ publishes its types only through package `exports`, which Node10
+    // resolution does not read. Point at them directly; the emitted `require` is unchanged.
+    "paths": {
+      "react-native": ["../../node_modules/react-native/types_generated/index.d.ts"]
+    }
   },
   "include": [
     "src/**/*"
