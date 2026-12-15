@@ -2,6 +2,8 @@ export { SvgRenderer, useSvgDocument, renderElementTree } from './SvgRenderer';
 export type { SvgRendererProps, UseSvgDocumentResult } from './SvgRenderer';
 export {
   planToTree,
+  planToChildren,
+  createChildrenBuilder,
   shapeToDesc,
   textToDesc,
   imageToDesc,

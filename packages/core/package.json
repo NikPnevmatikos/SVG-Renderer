@@ -1,6 +1,6 @@
 {
   "name": "svg-core",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Dependency-free SVG parser, normalizer, scene graph, render planner and geometry engine in TypeScript. Runs on React Native, web and Node.",
   "author": "NikPnevmatikos",
   "license": "MIT",

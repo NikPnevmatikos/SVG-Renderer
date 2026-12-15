@@ -9,14 +9,14 @@
     "preview": "vite preview --port 8083"
   },
   "dependencies": {
-    "react": "19.2.3",
-    "react-dom": "19.2.3",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
     "svg-core": "*",
     "svg-renderer": "*"
   },
   "devDependencies": {
-    "@types/react": "~19.2.4",
-    "@types/react-dom": "^19.2.0",
+    "@types/react": "~19.3.0",
+    "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^5.0.0",
     "typescript": "~5.9.2",
     "vite": "^7.0.0"

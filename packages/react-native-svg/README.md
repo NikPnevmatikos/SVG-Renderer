@@ -50,7 +50,7 @@ const doc = useMemo(() => parseSvg(xml), [xml]);
 | `style` | `ViewStyle` | Passed to the root `<Svg>`. |
 | `planOptions` | `PlanOptions` | Forwarded to `document.plan()`; `interactive` marks nodes that stay individual units. |
 | `viewBox` | `Rect` | Render only this document region, stretched onto `width × height`. |
-| `overrides` | `Map<SvgNode, StyleOverride>` | Per-node style overrides (selection highlights). |
+| `overrides` | `Map<SvgNode, StyleOverride>` | Per-node style overrides (selection highlights). With a new map, only the elements whose override object changed are rendered again. |
 | `children` | react-native-svg elements | Appended inside the root `<Svg>`, in document coordinates. |
 | `onDocument` | `(doc) => void` | Called when a document is parsed or received. |
 | `onError` | `(error) => void` | Called when parsing or fetching fails; nothing is rendered. |
@@ -96,7 +96,9 @@ rasterized for the resting camera (whole content while it fits a pixel budget, a
 viewport region beyond that) and re-anchored when a gesture ends and whenever the fingers rest
 for a moment mid-gesture, so a long pinch stays crisp. Each layer positions itself against the
 live camera and the previous layer stays until the new one has laid out, so re-anchoring never
-flashes or jumps.
+flashes or jumps. Under it sits a backdrop, the whole drawing at the scale that fits the viewport:
+when a pan or a zoom out goes past what the current layer covers, the backdrop shows there (soft
+until the next layer is ready) instead of blank space.
 
 | Prop | Type | Description |
 |---|---|---|
@@ -134,6 +136,11 @@ Ref: `fitToElement(id, opts)`, `fitToElements(ids, opts)`, `fitToBounds(rect, op
 Custom backends receive `camera` (the camera the layer is laid out for), `live` (the live camera as
 shared values) and `onReady`; they display the layer with the transform that maps `camera` onto
 `live` and call `onReady` once laid out, so the viewer can drop the layer being replaced.
+
+A layer is planned and drawn again only when something it draws changes. Keep `interactive`,
+`elementStyles`, `selectedStyle`, `regionOptions` and in-SVG `decorators` the same objects between
+renders (module constants or `useMemo`): a new object counts as a change even when its contents
+are equal.
 
 ## Web
 

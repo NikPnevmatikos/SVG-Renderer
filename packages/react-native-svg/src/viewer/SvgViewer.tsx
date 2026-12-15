@@ -49,7 +49,7 @@ import {
   type ResolvedInteractive,
 } from './interactive';
 import type { StyleOverride } from '../mapping';
-import type { ElementHit, FitOptions, SelectionMode, SharedCamera, SvgViewerProps, SvgViewerRef } from './types';
+import type { ElementHit, FitOptions, SelectionMode, SharedCamera, SvgViewerProps, SvgViewerRef, ViewerBackend } from './types';
 import { decoratorOpacity } from './visibility';
 
 const DEFAULT_DURATION = 350;
@@ -72,6 +72,10 @@ const DEFAULT_SELECTED_STYLE: StyleOverride = { stroke: { type: 'color', value: 
 /** Fraction of the content's larger dimension added around the rasterized region. */
 const REGION_SLACK = 0.03;
 const EMPTY_SET: ReadonlySet<string> = new Set();
+const NO_DECORATIONS: readonly DecoratorTarget[] = [];
+const NO_NODES: readonly SvgNode[] = [];
+/** The backdrop replaces nothing when it has laid out. */
+const ignoreLayerReady = (): void => {};
 
 function fitTarget(document: SvgViewerProps['document'], initialFit: SvgViewerProps['initialFit']): Rect {
   if (initialFit === 'viewBox') return document.viewBox ?? document.contentBounds;
@@ -99,13 +103,93 @@ function useLatest<T>(value: T): React.RefObject<T> {
   return ref;
 }
 
+/** `value`, but the earlier object for as long as `same` finds no difference: keeps what depends on it from being redone. */
+function useStable<T>(value: T, same: (a: T, b: T) => boolean): T {
+  const ref = React.useRef(value);
+  if (ref.current !== value && !same(ref.current, value)) ref.current = value;
+  return ref.current;
+}
+
+function sameNodes(a: readonly SvgNode[], b: readonly SvgNode[]): boolean {
+  return a.length === b.length && a.every((node, index) => node === b[index]);
+}
+
 /** A rasterized layer: the drawing laid out for one resting camera. */
 interface Layer {
   id: number;
   document: SvgDocument;
   camera: Camera;
   region: RenderRegion;
+  /** Scale of the initial fit when the layer was made; decorator visibility is relative to it. */
+  fitScale: number;
 }
+
+interface LayerViewProps {
+  backend: ViewerBackend;
+  layer: Layer;
+  planOptions: PlanOptions;
+  overrides: ReadonlyMap<SvgNode, StyleOverride>;
+  live: SharedCamera;
+  viewport: Size;
+  /** Targets of the in-SVG decorators. */
+  decorations: readonly DecoratorTarget[];
+  onLayerReady: (id: number) => void;
+}
+
+/**
+ * One layer, rendered again only when something it draws has changed. The viewer itself renders
+ * whenever the camera comes to rest, a layer is added or dropped, or a label is measured; a
+ * layer must not pay for any of that, least of all the outgoing one, which is about to be
+ * removed. So every prop here keeps its identity between viewer renders, and what depends on
+ * the layer alone (its decorations, its ready callback) is derived here.
+ */
+const LayerView = React.memo(function LayerView({
+  backend: Backend,
+  layer,
+  planOptions,
+  overrides,
+  live,
+  viewport,
+  decorations,
+  onLayerReady,
+}: LayerViewProps): React.ReactElement {
+  const { id, camera, fitScale } = layer;
+  // In-SVG decorations cannot fade on the UI thread; their visibility follows the camera the
+  // layer was laid out for, so it is settled once per layer: whenever a gesture ends or the
+  // drawing re-anchors.
+  const children = React.useMemo(() => {
+    const items = decorations.filter(
+      (t) =>
+        decoratorOpacity(
+          camera.scale,
+          fitScale,
+          Math.min(t.bbox.width, t.bbox.height),
+          t.decorator.minTargetSize,
+          t.decorator.minZoom,
+          t.decorator.maxZoom
+        ) > 0
+    );
+    if (items.length === 0) return undefined;
+    return items.map((t, index) => (
+      <React.Fragment key={`d${t.decoratorIndex}-${t.node.id ?? index}`}>{t.decorator.render(t.node, t.bbox, index)}</React.Fragment>
+    ));
+  }, [decorations, camera.scale, fitScale]);
+  const onReady = React.useCallback(() => onLayerReady(id), [onLayerReady, id]);
+  return (
+    <Backend
+      document={layer.document}
+      planOptions={planOptions}
+      overrides={overrides}
+      camera={camera}
+      live={live}
+      viewport={viewport}
+      region={layer.region}
+      onReady={onReady}
+    >
+      {children}
+    </Backend>
+  );
+});
 
 /**
  * Fixed-size view kept on a document-space anchor while the camera moves (UI thread). Its
@@ -343,10 +427,24 @@ export const SvgViewer = React.forwardRef<SvgViewerRef, SvgViewerProps>(function
     return map;
   }, [document, elementStyles, selection, selectedStyle, selectionMode, pressedId, pressedStyle]);
   const decoratorTargets = React.useMemo(() => resolveDecorators(document, decorators), [document, decorators]);
+  // Nodes that must be individual units: the interactive ones, plus any other node that carries
+  // an override. Only that second list can change the plan, and restyling an interactive
+  // element (selection, press feedback) leaves it as it was, so a tap keeps the plan options
+  // and with them the plan.
+  const restyled = useStable(
+    React.useMemo(() => {
+      const nodes: SvgNode[] = [];
+      for (const node of overrides.keys()) if (!resolvedInteractive.isInteractive(node)) nodes.push(node);
+      return nodes.length > 0 ? nodes : NO_NODES;
+    }, [resolvedInteractive, overrides]),
+    sameNodes
+  );
   const planOptions = React.useMemo<PlanOptions>(() => {
     const { isInteractive } = resolvedInteractive;
-    return { interactive: (node: SvgNode) => isInteractive(node) || overrides.has(node) };
-  }, [resolvedInteractive, overrides]);
+    if (restyled.length === 0) return { interactive: isInteractive };
+    const extra = new Set(restyled);
+    return { interactive: (node: SvgNode) => isInteractive(node) || extra.has(node) };
+  }, [resolvedInteractive, restyled]);
 
   const onLayout = React.useCallback((event: LayoutChangeEvent) => {
     const { width, height } = event.nativeEvent.layout;
@@ -392,24 +490,112 @@ export const SvgViewer = React.forwardRef<SvgViewerRef, SvgViewerProps>(function
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [base, minZoom, maxZoom]);
 
-  // Every resting camera gets its own layer. The previous layer stays mounted (still correctly
-  // placed, since every layer positions itself against the live camera) until the new one has
-  // laid out, so re-anchoring never flashes or jumps. Layers of an earlier document are dropped
-  // at once. The region gets a little slack around the content bounds: text bounds are
-  // estimated, miter joins can poke past half the stroke width, and cropping either would look
-  // like a bug.
-  React.useEffect(() => {
-    if (!base || !viewport) return;
-    const slack = Math.max(content.width, content.height) * REGION_SLACK;
-    const region = chooseRenderRegion(base, viewport, expandRect(content, slack), { pixelRatio: PixelRatio.get(), ...regionOptions });
-    regionRef.current = region;
-    const id = ++layerIdRef.current;
-    setLayers((previous) => [...previous.filter((layer) => layer.document === document).slice(-1), { id, document, camera: base, region }]);
-  }, [base, viewport, content, regionOptions, document]);
+  // What gets drawn: the content bounds with a little slack. Text bounds are estimated and miter
+  // joins can poke past half the stroke width; cropping either would look like a bug.
+  const area = React.useMemo(() => expandRect(content, Math.max(content.width, content.height) * REGION_SLACK), [content]);
 
-  const onLayerReady = React.useCallback((id: number) => {
-    setLayers((previous) => (previous.length > 1 ? previous.filter((layer) => layer.id >= id) : previous));
+  // The backdrop: the whole drawing, laid out once at the scale that fits it in the viewport and
+  // kept under the detail layers. Past the pixel budget a detail layer covers only the viewport
+  // and some overscan, so a long pan or a zoom out used to reveal blank space until the next
+  // layer was ready. Now it reveals the backdrop: soft, but the drawing. It is one layer no
+  // larger than the viewport, and it never renders again as the camera moves.
+  const backdrop = React.useMemo<Layer | null>(() => {
+    if (!viewport) return null;
+    const camera = fitCamera(content, viewport, padding);
+    return {
+      id: 0,
+      document,
+      camera,
+      region: {
+        viewBox: area,
+        x: camera.tx + area.x * camera.scale,
+        y: camera.ty + area.y * camera.scale,
+        width: area.width * camera.scale,
+        height: area.height * camera.scale,
+      },
+      fitScale: fitCamera(fitTarget(document, initialFit), viewport, padding).scale,
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [document, viewport, content, area, padding]);
+
+  // What the newest detail layer that has laid out covers, in document coordinates; an empty
+  // box while none has. The UI thread reads it to decide whether the backdrop has anything to show.
+  const coveredX0 = useSharedValue(0);
+  const coveredY0 = useSharedValue(0);
+  const coveredX1 = useSharedValue(0);
+  const coveredY1 = useSharedValue(0);
+  const coveredBy = React.useRef<Layer | null>(null);
+  const setCovered = React.useCallback((layer: Layer | null) => {
+    coveredBy.current = layer;
+    const box = layer?.region.viewBox;
+    coveredX0.value = box ? box.x : 0;
+    coveredY0.value = box ? box.y : 0;
+    coveredX1.value = box ? box.x + box.width : 0;
+    coveredY1.value = box ? box.y + box.height : 0;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Every resting camera gets its own detail layer, except the backdrop's own camera, which the
+  // backdrop already draws. The previous layer stays mounted (still correctly placed, since
+  // every layer positions itself against the live camera) until the new one has laid out, so
+  // re-anchoring never flashes or jumps. Layers of an earlier document are dropped at once.
+  React.useEffect(() => {
+    if (!base || !viewport || !backdrop) return;
+    if (camerasEqual(base, backdrop.camera, 1e-6)) {
+      regionRef.current = backdrop.region;
+      setCovered(null);
+      setLayers((previous) => (previous.length > 0 ? [] : previous));
+      return;
+    }
+    const region = chooseRenderRegion(base, viewport, area, { pixelRatio: PixelRatio.get(), ...regionOptions });
+    regionRef.current = region;
+    if (coveredBy.current && coveredBy.current.document !== document) setCovered(null);
+    const id = ++layerIdRef.current;
+    const fitScale = (fitRef.current ?? base).scale;
+    setLayers((previous) => [
+      ...previous.filter((layer) => layer.document === document).slice(-1),
+      { id, document, camera: base, region, fitScale },
+    ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [base, viewport, area, regionOptions, document, backdrop]);
+
+  const latestLayers = useLatest(layers);
+  const latestDocument = useLatest(document);
+  const onLayerReady = React.useCallback((id: number) => {
+    const ready = latestLayers.current.find((layer) => layer.id === id);
+    const current = coveredBy.current;
+    if (ready && ready.document === latestDocument.current && (!current || current.document !== ready.document || ready.id >= current.id)) {
+      setCovered(ready);
+    }
+    setLayers((previous) => (previous.length > 1 ? previous.filter((layer) => layer.id >= id) : previous));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // The backdrop shows only while part of the drawing inside the viewport lies outside what the
+  // detail layer covers. Everywhere else the detail layer is the picture, and a second, softer
+  // copy under it would only blur its edges.
+  const viewWidth = viewport?.width ?? 0;
+  const viewHeight = viewport?.height ?? 0;
+  const areaLeft = area.x;
+  const areaTop = area.y;
+  const areaRight = area.x + area.width;
+  const areaBottom = area.y + area.height;
+  const backdropStyle = useAnimatedStyle(() => {
+    'worklet';
+    if (coveredX1.value <= coveredX0.value || coveredY1.value <= coveredY0.value) return { opacity: 1 };
+    const scale = liveScale.value;
+    const slop = 0.5 / scale;
+    const left = Math.max(areaLeft, -liveTx.value / scale);
+    const top = Math.max(areaTop, -liveTy.value / scale);
+    const right = Math.min(areaRight, (viewWidth - liveTx.value) / scale);
+    const bottom = Math.min(areaBottom, (viewHeight - liveTy.value) / scale);
+    const covered =
+      left >= coveredX0.value - slop &&
+      top >= coveredY0.value - slop &&
+      right <= coveredX1.value + slop &&
+      bottom <= coveredY1.value + slop;
+    return { opacity: covered ? 0 : 1 };
+  }, [viewWidth, viewHeight, areaLeft, areaTop, areaRight, areaBottom]);
 
   const state = useLatest({ base, viewport, content, minZoom, maxZoom, padding });
 
@@ -796,28 +982,13 @@ export const SvgViewer = React.forwardRef<SvgViewerRef, SvgViewerProps>(function
   if (renderControls) controlsElement = renderControls(api);
   else if (controls !== false) controlsElement = <ViewerControls api={api} options={controls === true ? {} : controls} />;
 
-  // In-SVG decorations cannot fade on the UI thread; their visibility follows the resting camera,
-  // so it is re-evaluated whenever a gesture settles or the drawing re-anchors.
-  const svgDecorators = React.useMemo(() => {
-    if (!base) return undefined;
-    const fit = fitRef.current ?? base;
-    const items = decoratorTargets.filter(
-      (t) =>
-        t.decorator.layer === 'svg' &&
-        decoratorOpacity(
-          base.scale,
-          fit.scale,
-          Math.min(t.bbox.width, t.bbox.height),
-          t.decorator.minTargetSize,
-          t.decorator.minZoom,
-          t.decorator.maxZoom
-        ) > 0
-    );
-    if (items.length === 0) return undefined;
-    return items.map((t, index) => (
-      <React.Fragment key={`d${t.decoratorIndex}-${t.node.id ?? index}`}>{t.decorator.render(t.node, t.bbox, index)}</React.Fragment>
-    ));
-  }, [decoratorTargets, base]);
+  // In-SVG decorations are drawn by each layer for its own camera (see LayerView). Without any,
+  // the list keeps one identity, so a `decorators` array rebuilt on every app render (overlay
+  // labels only) still leaves the layers alone.
+  const svgDecorations = React.useMemo(() => {
+    const targets = decoratorTargets.filter((t) => t.decorator.layer === 'svg');
+    return targets.length > 0 ? targets : NO_DECORATIONS;
+  }, [decoratorTargets]);
 
   const overlayDecorators = React.useMemo(
     () => decoratorTargets.filter((t) => (t.decorator.layer ?? 'overlay') === 'overlay'),
@@ -897,21 +1068,33 @@ export const SvgViewer = React.forwardRef<SvgViewerRef, SvgViewerProps>(function
     <View style={[styles.container, style]} onLayout={onLayout}>
       <GestureDetector gesture={gesture}>
         <View style={StyleSheet.absoluteFill}>
+          {viewport && base && backdrop ? (
+            <Animated.View style={[StyleSheet.absoluteFill, styles.backdrop, backdropStyle]}>
+              <LayerView
+                backend={Backend}
+                layer={backdrop}
+                planOptions={planOptions}
+                overrides={overrides}
+                live={live}
+                viewport={viewport}
+                decorations={svgDecorations}
+                onLayerReady={ignoreLayerReady}
+              />
+            </Animated.View>
+          ) : null}
           {viewport && base
             ? layers.map((layer) => (
-                <Backend
+                <LayerView
                   key={layer.id}
-                  document={layer.document}
+                  backend={Backend}
+                  layer={layer}
                   planOptions={planOptions}
                   overrides={overrides}
-                  camera={layer.camera}
                   live={live}
                   viewport={viewport}
-                  region={layer.region}
-                  onReady={() => onLayerReady(layer.id)}
-                >
-                  {svgDecorators}
-                </Backend>
+                  decorations={svgDecorations}
+                  onLayerReady={onLayerReady}
+                />
               ))
             : null}
           {viewport && base
@@ -959,6 +1142,9 @@ export const SvgViewer = React.forwardRef<SvgViewerRef, SvgViewerProps>(function
 const styles = StyleSheet.create({
   container: {
     overflow: 'hidden',
+  },
+  backdrop: {
+    pointerEvents: 'none',
   },
   overlayItem: {
     position: 'absolute',
