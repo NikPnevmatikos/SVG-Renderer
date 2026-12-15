@@ -352,6 +352,11 @@ export interface SvgDocument {
    * index built on first use, then exact geometry (fill rule, stroke width, transforms).
    */
   elementsAt(point: Point, options?: HitTestOptions): SvgNode[];
+  /**
+   * Draw units for a backend. The result is cached: one plan for the default options and one
+   * per options object, so calling this again with the same object costs nothing. Options are
+   * read once; to plan differently (another `interactive` set, say) pass a new object.
+   */
   plan(options?: PlanOptions): RenderPlan;
 }
 

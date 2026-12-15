@@ -85,6 +85,10 @@ export function createDocument(parts: DocumentParts): SvgDocument {
   };
 
   let cachedPlan: RenderPlan | null = null;
+  // Plans for explicit options, kept per options object. A viewer lays the same drawing out
+  // again after every gesture with the same options; planning it once is enough. The entry
+  // goes away with the options object.
+  const plansByOptions = new WeakMap<PlanOptions, RenderPlan>();
   const document: SvgDocument = {
     viewBox,
     preserveAspectRatio: parts.preserveAspectRatio,
@@ -100,7 +104,12 @@ export function createDocument(parts: DocumentParts): SvgDocument {
         if (!cachedPlan) cachedPlan = planDocument(document, {});
         return cachedPlan;
       }
-      return planDocument(document, planOptions);
+      let plan = plansByOptions.get(planOptions);
+      if (!plan) {
+        plan = planDocument(document, planOptions);
+        plansByOptions.set(planOptions, plan);
+      }
+      return plan;
     },
   };
   if (width !== undefined) document.width = width;

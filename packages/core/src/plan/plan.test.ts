@@ -61,6 +61,20 @@ describe('planDocument without batching', () => {
     expect(plan.units[0]).toMatchObject({ kind: 'shape', interactive: true });
     expect(doc.plan()).toBe(doc.plan());
   });
+
+  it('caches one plan per options object', () => {
+    const doc = parseSvg('<svg><rect id="room" width="1" height="1"/><rect width="1" height="1"/></svg>');
+    const options = { interactive: (node: { id?: string }) => node.id === 'room' };
+    const plan = doc.plan(options);
+    expect(doc.plan(options)).toBe(plan);
+    // Equal options in another object are planned again: identity is the key.
+    const again = doc.plan({ ...options });
+    expect(again).not.toBe(plan);
+    expect(again).toEqual(plan);
+    // Explicit options never replace the default plan.
+    expect(doc.plan()).not.toBe(plan);
+    expect(doc.plan().dynamicIds.size).toBe(0);
+  });
 });
 
 describe('style batching', () => {
