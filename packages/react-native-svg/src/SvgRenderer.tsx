@@ -20,7 +20,14 @@ import Svg, {
   TSpan,
 } from 'react-native-svg';
 import type { PlanOptions, Rect as DocumentRect, SvgDocument, SvgNode, SvgSource } from 'svg-core';
-import { planToTree, type ElementDesc, type ElementType, type StyleOverride, type TreeOptions } from './mapping';
+import {
+  createChildrenBuilder,
+  rootProps,
+  type ElementDesc,
+  type ElementType,
+  type StyleOverride,
+  type TreeOptions,
+} from './mapping';
 import { useSvgDocument } from './useSvgDocument';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -63,19 +70,37 @@ export function renderElementTree(
   extraProps?: Record<string, unknown>,
   extraChildren?: React.ReactNode
 ): React.ReactElement | null {
+  return toElement(desc, (child) => renderElementTree(child), extraProps, extraChildren);
+}
+
+function toElement(
+  desc: ElementDesc,
+  renderChild: (child: ElementDesc) => React.ReactElement | null,
+  extraProps?: Record<string, unknown>,
+  extraChildren?: React.ReactNode
+): React.ReactElement | null {
   const Component = resolveComponent(desc);
   if (!Component) return null;
   const props = extraProps ? { ...desc.props, ...extraProps } : desc.props;
   let children: React.ReactNode;
   if (desc.text !== undefined) children = desc.text;
   else if (desc.children.length > 0 || extraChildren !== undefined) {
-    const rendered: React.ReactNode[] = desc.children
-      .map((child) => renderElementTree(child))
-      .filter((child) => child !== null);
+    const rendered: React.ReactNode[] = desc.children.map(renderChild).filter((child) => child !== null);
     if (extraChildren !== undefined) rendered.push(extraChildren);
     children = rendered;
   }
   return React.createElement(Component, { key: desc.key, ...props }, children);
+}
+
+type ElementCache = WeakMap<ElementDesc, React.ReactElement | null>;
+
+/** `renderElementTree` that remembers what it made: the same description gives the same element. */
+function cachedElement(desc: ElementDesc, cache: ElementCache): React.ReactElement | null {
+  const known = cache.get(desc);
+  if (known !== undefined) return known;
+  const element = toElement(desc, (child) => cachedElement(child, cache));
+  cache.set(desc, element);
+  return element;
 }
 
 export { useSvgDocument } from './useSvgDocument';
@@ -133,17 +158,45 @@ export function SvgRenderer({
     }
   }, [error, onError]);
 
-  const tree = React.useMemo(() => {
+  // Three steps, each redone only when its own inputs change. A viewer shows another region
+  // after every gesture and re-renders for reasons that never touch the drawing; neither may
+  // cost a pass over every shape.
+  const plan = React.useMemo(() => {
     if (!document) return null;
-    const plan = planOptions ? document.plan(planOptions) : document.plan();
+    return planOptions ? document.plan(planOptions) : document.plan();
+  }, [document, planOptions]);
+
+  // The drawing itself: every element under the root. Size and viewBox are not inputs, and
+  // React skips an element it is handed again unchanged, so a render that keeps the plan and
+  // the overrides leaves every shape alone.
+  //
+  // New overrides (a tap selects an element) do not start over either. The builder describes
+  // the drawing again but hands back the same descriptions for everything the change did not
+  // touch, and the cache turns the same description into the same element. Such a render then
+  // costs the elements it restyles and the groups around them, not the whole drawing.
+  const drawing = React.useMemo(() => {
+    if (!document || !plan) return null;
+    const cache: ElementCache = new WeakMap();
+    return { describe: createChildrenBuilder(plan, document), cache };
+  }, [document, plan]);
+
+  const content = React.useMemo(() => {
+    if (!drawing) return null;
+    return drawing
+      .describe(overrides)
+      .map((child) => cachedElement(child, drawing.cache))
+      .filter((child) => child !== null);
+  }, [drawing, overrides]);
+
+  const root = React.useMemo(() => {
+    if (!document) return null;
     const options: TreeOptions = {};
     if (width !== undefined) options.width = width;
     if (height !== undefined) options.height = height;
     if (viewBox !== undefined) options.viewBox = viewBox;
-    if (overrides !== undefined) options.overrides = overrides;
-    return planToTree(plan, document, options);
-  }, [document, planOptions, width, height, viewBox, overrides]);
+    return rootProps(document, options);
+  }, [document, width, height, viewBox]);
 
-  if (!tree) return <>{fallback}</>;
-  return renderElementTree(tree, style ? { style } : undefined, children);
+  if (!content || !root) return <>{fallback}</>;
+  return React.createElement(COMPONENTS.Svg, style ? { ...root, style } : root, content, children);
 }

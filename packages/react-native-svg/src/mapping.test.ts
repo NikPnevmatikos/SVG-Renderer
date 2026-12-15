@@ -1,5 +1,13 @@
 import { createDefaultStyle, parseSvg, type PlanOptions } from 'svg-core';
-import { matrixToTransform, paintToString, planToTree, styleToProps, type ElementDesc } from './mapping';
+import {
+  createChildrenBuilder,
+  matrixToTransform,
+  paintToString,
+  planToChildren,
+  planToTree,
+  styleToProps,
+  type ElementDesc,
+} from './mapping';
 
 const tree = (
   xml: string,
@@ -39,6 +47,110 @@ describe('styleToProps', () => {
     expect(paintToString({ type: 'ref', id: 'g', fallback: 'red' })).toBe('url(#g)');
     expect(matrixToTransform([1, 0, 0, 1, 0, 0])).toBeUndefined();
     expect(matrixToTransform([2, 0, 0, 2, 10, 5])).toBe('matrix(2 0 0 2 10 5)');
+  });
+});
+
+describe('planToChildren', () => {
+  it('gives the children of the tree, whatever region and size the root shows', () => {
+    const doc = parseSvg(`
+      <svg viewBox="0 0 10 10">
+        <defs><linearGradient id="g"><stop offset="0" stop-color="red"/></linearGradient></defs>
+        <rect id="a" width="4" height="4" fill="url(#g)"/>
+        <g opacity="0.5"><circle cx="5" cy="5" r="1"/></g>
+      </svg>`);
+    const plan = doc.plan();
+    const children = planToChildren(plan, doc);
+    expect(children.map((child) => child.type)).toEqual(['Defs', 'Rect', 'G']);
+    expect(planToTree(plan, doc).children).toEqual(children);
+    expect(planToTree(plan, doc, { width: 300, height: 200, viewBox: { x: 2, y: 2, width: 4, height: 4 } }).children).toEqual(children);
+  });
+
+  it('applies overrides', () => {
+    const doc = parseSvg('<svg viewBox="0 0 10 10"><rect id="a" width="4" height="4"/><rect id="b" x="5" width="4" height="4"/></svg>');
+    const a = doc.getElementById('a');
+    if (!a) throw new Error('missing node');
+    const plan = doc.plan({ interactive: (node) => node.id === 'a' });
+    const children = planToChildren(plan, doc, new Map([[a, { fill: { type: 'color', value: 'lime' } }]]));
+    expect(children.find((child) => child.props.id === 'a')?.props.fill).toBe('lime');
+  });
+});
+
+describe('createChildrenBuilder', () => {
+  const doc = parseSvg(`
+    <svg viewBox="0 0 30 10">
+      <defs><linearGradient id="g"><stop offset="0" stop-color="red"/></linearGradient></defs>
+      <rect id="a" width="4" height="4" fill="url(#g)"/>
+      <g id="left" opacity="0.5"><rect id="b" x="5" width="4" height="4"/><rect id="c" x="10" width="4" height="4"/></g>
+      <g id="right" opacity="0.5"><rect id="d" x="15" width="4" height="4"/></g>
+      <text id="t" x="20" y="5">hi</text>
+    </svg>`);
+  const ids = new Set(['a', 'b', 'c', 'd']);
+  const plan = doc.plan({ interactive: (node) => node.id !== undefined && ids.has(node.id) });
+  const node = (id: string) => {
+    const found = doc.getElementById(id);
+    if (!found) throw new Error(`missing ${id}`);
+    return found;
+  };
+  const lime = { fill: { type: 'color' as const, value: 'lime' } };
+  const findIn = (list: ElementDesc[], id: string): ElementDesc | undefined => {
+    for (const desc of list) {
+      if (desc.props.id === id) return desc;
+      const inside = findIn(desc.children, id);
+      if (inside) return inside;
+    }
+    return undefined;
+  };
+  const byId = (list: ElementDesc[], id: string): ElementDesc => {
+    const found = findIn(list, id);
+    if (!found) throw new Error(`no description for ${id}`);
+    return found;
+  };
+
+  it('describes the plan like planToChildren', () => {
+    const overrides = new Map([[node('b'), lime]]);
+    expect(createChildrenBuilder(plan, doc)()).toEqual(planToChildren(plan, doc));
+    expect(createChildrenBuilder(plan, doc)(overrides)).toEqual(planToChildren(plan, doc, overrides));
+    expect(planToChildren(plan, doc).map((desc) => desc.type)).toEqual(['Defs', 'Rect', 'G', 'G', 'Text']);
+  });
+
+  it('returns the same list while nothing changes', () => {
+    const describe = createChildrenBuilder(plan, doc);
+    const first = describe();
+    expect(describe()).toBe(first);
+    expect(describe(new Map())).toBe(first);
+    const overrides = new Map([[node('b'), lime]]);
+    const restyled = describe(overrides);
+    expect(restyled).not.toBe(first);
+    // Another map holding the same override objects changes nothing.
+    expect(describe(new Map(overrides))).toBe(restyled);
+  });
+
+  it('keeps every description an override change does not touch', () => {
+    const describe = createChildrenBuilder(plan, doc);
+    const before = describe();
+    const after = describe(new Map([[node('b'), lime]]));
+
+    expect(byId(after, 'b').props.fill).toBe('lime');
+    expect(byId(after, 'b')).not.toBe(byId(before, 'b'));
+    // The group around the restyled element is new, its other child is not.
+    expect(byId(after, 'left')).not.toBe(byId(before, 'left'));
+    expect(byId(after, 'c')).toBe(byId(before, 'c'));
+    // Everything else, the definitions included, is the very same object.
+    expect(after[0]).toBe(before[0]);
+    for (const id of ['a', 'right', 'd', 't']) expect(byId(after, id)).toBe(byId(before, id));
+    expect(after.map((desc) => desc.key)).toEqual(before.map((desc) => desc.key));
+  });
+
+  it('goes back to the plain description when an override is removed', () => {
+    const describe = createChildrenBuilder(plan, doc);
+    const plain = describe();
+    const plainB = { ...byId(plain, 'b') };
+    describe(new Map([[node('b'), lime]]));
+    const moved = describe(new Map([[node('d'), lime]]));
+    expect(byId(moved, 'b')).toEqual(plainB);
+    expect(byId(moved, 'd').props.fill).toBe('lime');
+    expect(byId(moved, 'a')).toBe(byId(plain, 'a'));
+    expect(describe()).toEqual(planToChildren(plan, doc));
   });
 });
 

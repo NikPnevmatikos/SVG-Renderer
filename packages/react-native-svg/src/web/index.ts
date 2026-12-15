@@ -15,6 +15,8 @@ export { useSvgDocument } from '../useSvgDocument';
 export type { UseSvgDocumentResult } from '../useSvgDocument';
 export {
   planToTree,
+  planToChildren,
+  createChildrenBuilder,
   shapeToDesc,
   textToDesc,
   imageToDesc,

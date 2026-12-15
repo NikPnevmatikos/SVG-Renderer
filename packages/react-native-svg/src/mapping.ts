@@ -237,47 +237,104 @@ function groupBeginToDesc(unit: Extract<DrawUnit, { kind: 'group-begin' }>, key:
   return { type: 'G', key, props, children: [] };
 }
 
-/** Append draw units as children of `container`, nesting `group-begin` / `group-end` pairs. */
-function appendUnits(
-  container: ElementDesc,
+/** What one pass over a list of draw units produced, kept so the next pass can reuse it. */
+interface UnitMemo {
+  /** Description last made for the unit at each index (group ends have none). */
+  descs: (ElementDesc | undefined)[];
+  /** Override that went into each leaf's description. */
+  overrides: (StyleOverride | undefined)[];
+  /** The list last returned. */
+  children: ElementDesc[] | null;
+}
+
+function createUnitMemo(): UnitMemo {
+  return { descs: [], overrides: [], children: null };
+}
+
+interface GroupFrame {
+  /** Index and key of the `group-begin` unit; the root list has none. */
+  begin?: { unit: Extract<DrawUnit, { kind: 'group-begin' }>; index: number; key: string };
+  children: ElementDesc[];
+  /** Something inside was described anew in this pass. */
+  changed: boolean;
+}
+
+/**
+ * Describe draw units as elements, nesting `group-begin` / `group-end` pairs. With a memo from
+ * an earlier pass over the same units, everything whose override is the same object as then
+ * comes back as the same description; a group is described anew only when something inside it
+ * was, and the list itself is the earlier one when nothing changed at all.
+ */
+function describeUnits(
   units: readonly DrawUnit[],
   keyPrefix: string,
-  overrides?: ReadonlyMap<SvgNode, StyleOverride>
-): void {
-  const stack: ElementDesc[] = [container];
-  let counter = 0;
-  for (const unit of units) {
-    const parent = stack[stack.length - 1] ?? container;
-    const key = `${keyPrefix}${counter++}`;
+  overrides: ReadonlyMap<SvgNode, StyleOverride> | undefined,
+  memo: UnitMemo
+): ElementDesc[] {
+  const root: GroupFrame = { children: [], changed: memo.children === null };
+  const stack: GroupFrame[] = [root];
+  const closeGroup = (): void => {
+    const group = stack.pop();
+    if (!group?.begin) return;
+    const parent = stack[stack.length - 1] ?? root;
+    const { unit, index, key } = group.begin;
+    let desc = memo.descs[index];
+    if (!desc || group.changed) {
+      desc = { ...(desc ?? groupBeginToDesc(unit, key)), children: group.children };
+      memo.descs[index] = desc;
+      parent.changed = true;
+    }
+    parent.children.push(desc);
+  };
+
+  units.forEach((unit, index) => {
+    const frame = stack[stack.length - 1] ?? root;
+    const key = `${keyPrefix}${index}`;
     switch (unit.kind) {
-      case 'group-begin': {
-        const group = groupBeginToDesc(unit, key);
-        parent.children.push(group);
-        stack.push(group);
+      case 'group-begin':
+        stack.push({ begin: { unit, index, key }, children: [], changed: false });
         break;
-      }
       case 'group-end':
-        if (stack.length > 1) stack.pop();
+        if (stack.length > 1) closeGroup();
         break;
       case 'shape':
-        parent.children.push(shapeToDesc(unit.node, key, overrides?.get(unit.node)));
-        break;
       case 'text':
-        parent.children.push(textToDesc(unit.node, key, overrides?.get(unit.node)));
+      case 'image': {
+        const override = overrides?.get(unit.node);
+        let desc = memo.descs[index];
+        if (!desc || memo.overrides[index] !== override) {
+          if (unit.kind === 'shape') desc = shapeToDesc(unit.node, key, override);
+          else if (unit.kind === 'text') desc = textToDesc(unit.node, key, override);
+          else desc = imageToDesc(unit.node, key, override);
+          memo.descs[index] = desc;
+          memo.overrides[index] = override;
+          frame.changed = true;
+        }
+        frame.children.push(desc);
         break;
-      case 'image':
-        parent.children.push(imageToDesc(unit.node, key, overrides?.get(unit.node)));
+      }
+      case 'batch': {
+        let desc = memo.descs[index];
+        if (!desc) {
+          desc = {
+            type: 'Path',
+            key,
+            props: { ...styleToProps(unit.style), d: serializePathData(unit.path) },
+            children: [],
+          };
+          memo.descs[index] = desc;
+          frame.changed = true;
+        }
+        frame.children.push(desc);
         break;
-      case 'batch':
-        parent.children.push({
-          type: 'Path',
-          key,
-          props: { ...styleToProps(unit.style), d: serializePathData(unit.path) },
-          children: [],
-        });
-        break;
+      }
     }
-  }
+  });
+  // A plan always closes its groups; if one is left open, close it rather than lose it.
+  while (stack.length > 1) closeGroup();
+
+  if (root.changed || memo.children === null) memo.children = root.children;
+  return memo.children;
 }
 
 /**
@@ -317,9 +374,8 @@ export function clipPathToDesc(def: ClipPathDef, key: string): ElementDesc {
   const props: Record<string, unknown> = { id: def.id };
   const transform = matrixToTransform(def.transform);
   if (transform !== undefined) props.transform = transform;
-  const desc: ElementDesc = { type: 'ClipPath', key, props, children: [] };
-  appendUnits(desc, planSubtree(def.root).units, `${key}-`);
-  return desc;
+  const children = describeUnits(planSubtree(def.root).units, `${key}-`, undefined, createUnitMemo());
+  return { type: 'ClipPath', key, props, children };
 }
 
 const RAW_COMPONENTS: Record<string, string> = {
@@ -409,11 +465,51 @@ export function rootProps(document: SvgDocument, options: TreeOptions): Record<s
   return props;
 }
 
+/**
+ * Everything that goes inside the root `<Svg>`: the definitions, then the plan's units. These
+ * depend on the plan and the overrides only, never on the size or the viewBox, so a renderer
+ * can keep them while the region it shows changes.
+ */
+export function planToChildren(
+  plan: RenderPlan,
+  document: SvgDocument,
+  overrides?: ReadonlyMap<SvgNode, StyleOverride>
+): ElementDesc[] {
+  return createChildrenBuilder(plan, document)(overrides);
+}
+
+/**
+ * `planToChildren` for a plan that is described again and again as its overrides change (a tap
+ * selects an element, a press highlights one). Every call returns the complete list, but made
+ * of the very same description objects for everything the change did not touch: an element
+ * whose override is the same object as last time, the definitions, and any group with nothing
+ * new inside. When nothing changed the list itself is the same. A renderer can therefore keep
+ * what it made from each description and redo only the rest. Treat the result as read-only.
+ */
+export function createChildrenBuilder(
+  plan: RenderPlan,
+  document: SvgDocument
+): (overrides?: ReadonlyMap<SvgNode, StyleOverride>) => ElementDesc[] {
+  const defs = defsToDesc(document);
+  const memo = createUnitMemo();
+  let units: ElementDesc[] | null = null;
+  let children: ElementDesc[] = [];
+  return (overrides) => {
+    const next = describeUnits(plan.units, 'u', overrides, memo);
+    if (next !== units) {
+      units = next;
+      children = defs ? [defs, ...next] : next;
+    }
+    return children;
+  };
+}
+
 /** Convert a render plan into an element tree description rooted at `<Svg>`. */
 export function planToTree(plan: RenderPlan, document: SvgDocument, options: TreeOptions = {}): ElementDesc {
-  const root: ElementDesc = { type: 'Svg', key: 'root', props: rootProps(document, options), children: [] };
-  const defs = defsToDesc(document);
-  if (defs) root.children.push(defs);
-  appendUnits(root, plan.units, 'u', options.overrides);
-  return root;
+  return {
+    type: 'Svg',
+    key: 'root',
+    props: rootProps(document, options),
+    children: planToChildren(plan, document, options.overrides),
+  };
 }
